@@ -1,0 +1,24 @@
+# Манифест модуля collibri-tg (Collibri).
+
+name: "Telegram Transport"
+description: "Транспорт Telegram: три бота, получение апдейтов и отправка сообщений/медиа через шину Collibri."
+
+entry: bot.py
+
+# Модуль отдаёт HTTP-методы через прокси панели (/send, /send_media, /file).
+web: true
+web_path: tg
+
+# Требования к окружению. Значения ${...} подставляет ядро Collibri из своего
+# окружения: токены живут в настройках панели, а не в репозитории.
+env:
+  TELEGRAM_TOKEN_MAIN:
+    required: true
+    secret: true
+    description: "токен главного Telegram-бота"
+  TELEGRAM_TOKEN_REPEATER_1:
+    secret: true
+    description: "токен первого Telegram-бота-повторителя (необязателен)"
+  TELEGRAM_TOKEN_REPEATER_2:
+    secret: true
+    description: "токен второго Telegram-бота-повторителя (необязателен)"
