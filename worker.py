@@ -1,13 +1,15 @@
 """
-Транспорт Telegram: три бота, приём апдейтов, отправка сообщений и медиа.
+Логика транспорта Telegram, отделённая от запуска.
 
 Модуль только перевозит данные между Telegram и шиной Collibri.
 Никакой логики моста здесь нет: привязки «канал ↔ чат», реплики,
-редактирование и карма живут в модулях ядра. Модуль не хранит состояние,
-кроме курсоров getUpdates (они в памяти; Telegram просит new_offset).
+редактирование и карма живут в модулях ядра.
 
 Боты: main (главный), repeater1 и repeater2 (ретрансляторы). Исходящие
 по умолчанию шлёт main, либо того, кого попросил отправитель.
+
+Курсор getUpdates и курсор событий шины сохраняются в data/state.json:
+после перезапуска не теряются и не дублируются.
 
 Зависимостей, кроме стандартной библиотеки, нет: HTTP к Telegram —
 urllib. Поэтому модуль не ставит ничего через pip.
@@ -43,12 +45,60 @@ HTTP_TIMEOUT = POLL_TIMEOUT + 20
 # Предел file_size в preferences, чтобы не тянуть многомегабайтные файлы.
 MAX_MEDIA_BYTES = 50 * 1024 * 1024
 
-# Папка для скачанных файлов (в папке модуля).
+# Папка для скачанных файлов и состояния (в папке модуля).
 DATA_DIR = Path(__file__).resolve().parent / "data"
+STATE_FILE = DATA_DIR / "state.json"
 
 
 def log(message: str) -> None:
     print(f"[collibri-tg] {message}", flush=True)
+
+
+class StateStore:
+    """Состояние модуля в data/state.json.
+
+    Здесь живут курсоры: offset getUpdates для каждого бота и курсор
+    событий шины. Файл переживает перезапуск модуля и пишется атомарно
+    (через временный файл и replace), чтобы сбой записи не портил данные.
+    """
+
+    def __init__(self, path: Path | None = None) -> None:
+        self.path = path or STATE_FILE
+        self._lock = threading.Lock()
+        self._data: dict = self._load()
+
+    def _load(self) -> dict:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def save(self) -> None:
+        with self._lock:
+            self._write()
+
+    def _write(self) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps(self._data, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            tmp.replace(self.path)
+        except OSError as e:
+            log(f"не удалось сохранить состояние: {e}")
+
+    def get(self, key: str, default=None):
+        with self._lock:
+            return self._data.get(key, default)
+
+    def set(self, key: str, value, *, save: bool = True) -> None:
+        with self._lock:
+            self._data[key] = value
+            if save:
+                self._write()
 
 
 # ============================================================
@@ -116,6 +166,18 @@ class TelegramBot:
         if offset is not None:
             params["offset"] = offset
         return self._call("getUpdates", params, timeout=HTTP_TIMEOUT)
+
+    def delete_webhook(self) -> bool:
+        """Снимает вебхук перед поллингом.
+
+        Если к боту когда-либо привязывали вебхук, getUpdates отвечает
+        409 Conflict. Снимаем его один раз при старте, иначе поллинг не
+        начнётся.
+        """
+        return bool(self._call("deleteWebhook", {"drop_pending_updates": False}))
+
+    def get_chat(self, chat_id: int) -> dict:
+        return self._call("getChat", {"chat_id": chat_id})
 
     # ---------- отправка ----------
 
@@ -371,12 +433,20 @@ class TelegramTransport:
     (offset = последний update_id + 1).
     """
 
-    def __init__(self, bots: dict[str, TelegramBot], publish) -> None:
+    def __init__(self, bots: dict[str, TelegramBot], publish,
+                 state: StateStore | None = None) -> None:
         self.bots = bots
         self.publish = publish
+        self.state = state or StateStore()
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
-        self._cursor: dict[str, int | None] = {name: None for name in bots}
+        # Курсоры getUpdates: переживают перезапуск модуля. Без этого
+        # Telegram после рестарта отдаёт те же апдейты заново.
+        saved = self.state.get("tg_offsets") or {}
+        self._cursor: dict[str, int | None] = {
+            name: (saved.get(name) if isinstance(saved, dict) else None)
+            for name in bots
+        }
         # Флаг на каждого бота: удалённый бот прекращает опрос, даже если
         # общий стоп ещё не поднят.
         self._bot_stop: dict[str, threading.Event] = {}
@@ -419,6 +489,21 @@ class TelegramTransport:
             self._bump("send_errors", str(e))
             raise
 
+    def get_chat(self, chat_id: int, sender: str | None = None) -> dict:
+        """Информация о чате (getChat)."""
+        return self._bot(sender).get_chat(chat_id)
+
+    def download_file(self, file_id: str, sender: str | None = None) -> dict:
+        """Скачивает файл Telegram по file_id в data/."""
+        bot = self._bot(sender)
+        info = bot.get_file(file_id)
+        path_local = bot.download_file(info["file_path"], file_id)
+        return {
+            "file_path": info.get("file_path"),
+            "local_path": str(path_local),
+            "file_size": info.get("file_size"),
+        }
+
     def _bot(self, sender: str | None) -> TelegramBot:
         name = (sender or "main").strip().lower()
         with self._lock:
@@ -456,6 +541,8 @@ class TelegramTransport:
             self.bots[name] = bot
             self._cursor[name] = None
 
+        self._save_offsets()
+
         if not self._stop.is_set():
             self._start_poll_thread(name, bot)
 
@@ -482,6 +569,7 @@ class TelegramTransport:
             bot_stop.set()
 
         if bot is not None:
+            self._save_offsets()
             extra = load_extra_bots()
             if extra.pop(name, None) is not None:
                 save_extra_bots(extra)
@@ -520,9 +608,18 @@ class TelegramTransport:
                    bot_stop: threading.Event | None = None) -> None:
         bot_stop = bot_stop or threading.Event()
 
+        # Вебхук и getUpdates несовместимы: со снятым вебхуком поллинг
+        # стартует, без снятия Telegram отвечает 409 Conflict.
+        try:
+            bot.delete_webhook()
+        except TelegramError as e:
+            log(f"deleteWebhook не удался для {name}: {e}")
+
         while not self._stop.is_set() and not bot_stop.is_set():
+            with self._lock:
+                offset = self._cursor.get(name)
             try:
-                updates = bot.get_updates(self._cursor.get(name))
+                updates = bot.get_updates(offset)
             except TelegramError as e:
                 self._bump("poll_errors", f"{name}: {e}")
                 log(f"ошибка getUpdates ({name}): {e}")
@@ -536,13 +633,16 @@ class TelegramTransport:
                 self._stop.wait(5)
                 continue
 
+            advanced = False
             for update in updates:
                 if bot_stop.is_set():
                     break
 
                 update_id = update.get("update_id")
                 if update_id is not None:
-                    self._cursor[name] = update_id + 1
+                    with self._lock:
+                        self._cursor[name] = update_id + 1
+                    advanced = True
 
                 self._bump("updates")
 
@@ -557,9 +657,22 @@ class TelegramTransport:
                     self._bump("poll_errors", f"publish: {e}")
                     log(f"не удалось опубликовать апдейт: {e}")
 
+            if advanced:
+                # Сохраняем курсор после обработки пачки, а не после каждого
+                # апдейта: запись файла на каждое сообщение лишняя.
+                self._save_offsets()
+
             if not updates and not bot_stop.is_set():
                 # Лонг-поллинг вернулся пустым — короткая пауза, чтобы не греть CPU.
                 bot_stop.wait(0.2)
+
+    def _save_offsets(self) -> None:
+        with self._lock:
+            offsets = {
+                name: cursor for name, cursor in self._cursor.items()
+                if cursor is not None
+            }
+        self.state.set("tg_offsets", offsets)
 
 
 # ============================================================
@@ -597,21 +710,28 @@ def load_extra_bots() -> dict[str, str]:
         if str(name).strip() and str(token).strip()
     }
 
-# Имена известных ботов. **Любой** дополнительный бот добавляется переменной
-# окружения TELEGRAM_TOKEN_<ИМЯ>: имя берётся из нее, регистр не важен.
-#    TELEGRAM_TOKEN_MAIN        → main
-#    TELEGRAM_TOKEN_REPEATER_1  → repeater_1 (подчёркивания сохраняются)
-#    TELEGRAM_TOKEN_SALES       → sales
-# Ядро Collibri передаёт модулю всё своё окружение, поэтому новый бот не
-# требует правки кода: достаточно добавить переменную в окружение панели.
-TOKEN_PREFIX = "TELEGRAM_TOKEN_"
+# Имена ботов берутся из переменных окружения с префиксом TG_BOT_<ИМЯ>
+# (его объявляет module.yaml как tg_bot_*). Имя — суффикс в нижнем
+# регистре, дефис и пробел заменяются на «_»:
+#    TG_BOT_MAIN        → main
+#    TG_BOT_REPEATER_1  → repeater_1 (подчёркивания сохраняются)
+#    TG_BOT_SALES       → sales
+# Для совместимости со старыми настройками принимается и TELEGRAM_TOKEN_.
+TOKEN_PREFIX = "TG_BOT_"
+LEGACY_TOKEN_PREFIX = "TELEGRAM_TOKEN_"
 
 
 def bot_name_from_env(env_name: str) -> str | None:
-    """TELEGRAM_TOKEN_SALES → 'sales'. Не наш префикс — None."""
-    if not env_name.startswith(TOKEN_PREFIX):
+    """TG_BOT_SALES → 'sales'. Не наш префикс — None."""
+    upper = env_name.upper()
+    if upper.startswith(TOKEN_PREFIX):
+        prefix = TOKEN_PREFIX
+    elif upper.startswith(LEGACY_TOKEN_PREFIX):
+        prefix = LEGACY_TOKEN_PREFIX
+    else:
         return None
-    name = env_name[len(TOKEN_PREFIX):].strip().lower()
+
+    name = env_name[len(prefix):].strip().lower()
     if not name:
         return None
     return name
@@ -622,22 +742,37 @@ def discover_tokens(environ: dict[str, str] | None = None) -> dict[str, str]:
     Собирает токены из окружения: {имя бота: токен}.
 
     Имена нормализуются в нижний регистр, дефис и пробел заменяются на «_».
-    main обязателен, остальные необязательны.
+    main обязателен, остальные необязательны. TG_BOT_* важнее старых
+    TELEGRAM_TOKEN_*: если заданы оба, побеждает новый префикс.
     """
     environ = os.environ if environ is None else environ
 
-    found: dict[str, str] = {}
+    primary: dict[str, str] = {}
+    legacy: dict[str, str] = {}
     for key, value in environ.items():
-        name = bot_name_from_env(key)
-        if name is None:
+        upper = key.upper()
+        if upper.startswith(TOKEN_PREFIX):
+            target = primary
+            name = key[len(TOKEN_PREFIX):]
+        elif upper.startswith(LEGACY_TOKEN_PREFIX):
+            target = legacy
+            name = key[len(LEGACY_TOKEN_PREFIX):]
+        else:
             continue
+
+        name = name.strip().lower().replace("-", "_").replace(" ", "_")
         token = (value or "").strip()
-        if not token:
-            continue
-        found[name.replace("-", "_").replace(" ", "_")] = token
+        if name and token:
+            target[name] = token
+
+    found = dict(legacy)
+    found.update(primary)
 
     if "main" not in found:
-        raise RuntimeError(f"не задан {TOKEN_PREFIX}MAIN")
+        raise RuntimeError(
+            f"не задан ни один токен главного бота: TG_BOT_MAIN "
+            f"(или TELEGRAM_TOKEN_MAIN)"
+        )
 
     return found
 

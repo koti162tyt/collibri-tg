@@ -1,7 +1,7 @@
 # Манифест модуля collibri-tg (Collibri).
 
 name: "Telegram Transport"
-description: "Транспорт Telegram: три бота, получение апдейтов и отправка сообщений/медиа через шину Collibri."
+description: "Транспорт Telegram: именованные боты, получение апдейтов и отправка сообщений/медиа через шину Collibri."
 
 entry: bot.py
 
@@ -9,16 +9,10 @@ entry: bot.py
 web: true
 web_path: tg
 
-# Требования к окружению. Значения ${...} подставляет ядро Collibri из своего
-# окружения: токены живут в настройках панели, а не в репозитории.
+# Требования к окружению. Префикс tg_bot_* захватывает все переменные
+# окружения с этим префиксом: TG_BOT_MAIN=<токен>, TG_BOT_<ИМЯ>=<токен>.
+# Токены живут в настройках панели, а не в репозитории.
 env:
-  TELEGRAM_TOKEN_MAIN:
+  tg_bot_*:
     required: true
-    secret: true
-    description: "токен главного Telegram-бота"
-  TELEGRAM_TOKEN_REPEATER_1:
-    secret: true
-    description: "токен первого Telegram-бота-повторителя (необязателен)"
-  TELEGRAM_TOKEN_REPEATER_2:
-    secret: true
-    description: "токен второго Telegram-бота-повторителя (необязателен)"
+    description: "токены Telegram-ботов: TG_BOT_MAIN обязателен, остальные (TG_BOT_<ИМЯ>) — по желанию"
