@@ -16,3 +16,10 @@ env:
   tg_bot_*:
     required: true
     description: "токены Telegram-ботов: TG_BOT_MAIN обязателен, остальные (TG_BOT_<ИМЯ>) — по желанию"
+
+# Проверки модуля для CI ядра Collibri. Офлайн: без токенов и без сети.
+checks:
+  - name: compile
+    run: python -m py_compile bot.py worker.py web.py link.py transport_client.py
+  - name: transport
+    run: python ci_check.py
