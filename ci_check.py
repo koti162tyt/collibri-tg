@@ -35,6 +35,7 @@ from worker import (  # noqa: E402
     TelegramTransport,
     discover_tokens,
     load_bots,
+    normalize_bot_name,
 )
 
 
@@ -55,6 +56,11 @@ def test_env() -> None:
 
     toks3 = discover_tokens({"TG_BOT_MAIN": "new", "TELEGRAM_TOKEN_MAIN": "old"})
     check("TG_BOT_ важнее старого", toks3 == {"main": "new"}, str(toks3))
+
+    toks4 = discover_tokens({"TG_BOT_MAIN": "1:a", "TG_BOT_SALES-TEAM": "2:b", "TG_BOT_EMPTY": ""})
+    check("имена нормализуются, пустые игнорируются", toks4 == {"main": "1:a", "sales_team": "2:b"}, str(toks4))
+    check("normalize_bot_name", normalize_bot_name(" Sales-Team ") == "sales_team"
+          and normalize_bot_name("") is None and normalize_bot_name(None) is None)
 
     try:
         discover_tokens({"TG_BOT_SALES": "x"})
@@ -104,7 +110,13 @@ class FakeBot(TelegramBot):
     def get_chat(self, chat_id: int) -> dict:
         return {"id": chat_id}
 
+    def send_message(self, chat_id: int, text: str, **kwargs) -> dict:
+        self.last_send = ("msg", chat_id, text, kwargs)
+        return {"message_id": 11}
 
+    def send_media(self, chat_id: int, media: str, **kwargs) -> dict:
+        self.last_send = ("media", chat_id, media, kwargs)
+        return {"message_id": 12}
 def test_transport() -> None:
     tmp = Path(tempfile.mkdtemp(prefix="tg-ci-"))
     state_path = tmp / "state.json"
@@ -129,6 +141,193 @@ def test_transport() -> None:
     bot2 = FakeBot("main", "1:a")
     tr2 = TelegramTransport({"main": bot2}, lambda p: None, state=StateStore(state_path))
     check("курсор восстановлен после рестарта", tr2._cursor["main"] == 101, str(tr2._cursor))
+
+
+def test_per_bot_topics() -> None:
+    """Per-bot topic: публикация в общий и в telegram.update.<bot>."""
+    import bot as bmod
+
+    class RecorderLink:
+        available = True
+
+        def __init__(self) -> None:
+            self.published: list[tuple[str, dict]] = []
+            self.calls: list[tuple] = []
+
+        def publish(self, topic, payload) -> None:
+            self.published.append((topic, payload))
+
+        def events(self, since=0, topics=None, limit=100) -> dict:
+            # Независимые читатели: курсор у каждого свой, шина его не хранит.
+            self.calls.append((since, topics, limit))
+            matching = [
+                {"id": n + 1, "topic": topic, "payload": payload}
+                for n, (topic, payload) in enumerate(self.published)
+                if since < n + 1 and (topics is None or topic in topics)
+            ]
+            result = matching[:limit]
+            cursor = result[-1]["id"] if result else len(self.published)
+            return {"events": result, "cursor": cursor, "newest": len(self.published), "dropped": False}
+
+    class FakeBus(bmod.Bus):
+        def __init__(self, transport, state, link) -> None:
+            super().__init__(transport, state)
+            self._link = link
+            self.available = True
+
+    tmp = Path(tempfile.mkdtemp(prefix="tg-ci-"))
+    state = StateStore(tmp / "state.json")
+    bot = FakeBot("main", "1:a")
+    ai_bot = FakeBot("ai", "2:b")
+    tr = TelegramTransport({"main": bot, "ai": ai_bot}, lambda p: None, state=state)
+
+    link = RecorderLink()
+    bus = FakeBus(tr, state, link)
+
+    payload = {"bot": "ai", "update_id": 1, "kind": "message", "text": "hi", "chat": {"id": 5}}
+    bus.publish_update(payload)
+    topics = [t for t, _ in link.published]
+    check("публикация в общий telegram.update", "telegram.update" in topics, str(topics))
+    check("публикация в telegram.update.ai", "telegram.update.ai" in topics, str(topics))
+    check("в оба topic один и тот же payload",
+          all(p is payload for _, p in link.published) and len(link.published) == 2,
+          str(link.published))
+
+    # имя бота нормализуется и в topic
+    bus.publish_update({"bot": "Sales-Team", "update_id": 2})
+    check("topic нормализованного имени", ("telegram.update.sales_team", {"bot": "Sales-Team", "update_id": 2})
+          in link.published, str(link.published))
+
+    # неизвестный/пустой bot не ломает публикацию
+    before = len(link.published)
+    bus.publish_update({"bot": None, "update_id": 3})
+    bus.publish_update({"update_id": 4})
+    bus.publish_update({"bot": "", "update_id": 5})
+    bus.publish_update({"bot": "  ", "update_id": 6})
+    only_common = all(t == "telegram.update" for t, _ in link.published[before:])
+    check("без bot — только общий topic, без ошибок",
+          only_common and len(link.published) - before == 4, str(link.published[before:]))
+
+    # два независимых читателя получают один и тот же апдейт
+    reader_a = link.events(since=0, topics=["telegram.update.ai"])
+    reader_b = link.events(since=0, topics=["telegram.update.ai"])
+    check("два читателя видят апдейт", len(reader_a["events"]) == 1 and len(reader_b["events"]) == 1)
+    check("курсор у читателей независим",
+          reader_a["cursor"] == reader_b["cursor"]
+          and link.events(since=reader_a["cursor"], topics=["telegram.update.ai"])["events"] == [])
+    # читатель общего потока видит все события ботов, per-bot — только своего
+    common = link.events(since=0, topics=["telegram.update"])
+    per_bot = link.events(since=0, topics=["telegram.update.ai"])
+    check("общий topic содержит все апдейты", len(common["events"]) >= 6, str(len(common["events"])))
+    check("per-bot topic только своего бота",
+          len(per_bot["events"]) == 1 and per_bot["events"][0]["payload"]["bot"] == "ai")
+
+    # отправка через sender с любого модуля: бот не привязан к «владельцу»
+    tr.send_message("ai", 5, "hello")
+    check("send_message от имени ai", ai_bot.last_send[0] == "msg" and ai_bot.last_send[1] == 5,
+          str(ai_bot.last_send))
+    tr.send_message("AI", 5, "again")
+    check("sender нормализуется", ai_bot.last_send[2] == "again", str(ai_bot.last_send))
+
+
+def test_multi_reader_bus() -> None:
+    """Шина транспорта: несколько читателей и команда telegram.send с любым sender."""
+    import bot as bmod
+
+    class SharedBus:
+        """Мини-EventBus как в core/link.py: у читателя свой курсор."""
+        def __init__(self) -> None:
+            self.events: list[dict] = []
+
+        def publish(self, topic, payload) -> None:
+            self.events.append({"id": len(self.events) + 1, "topic": topic, "payload": payload})
+
+        def read(self, since: int, topics: list[str] | None = None, limit: int = 100) -> dict:
+            selected = [e for e in self.events if e["id"] > since
+                        and (topics is None or e["topic"] in topics)][:limit]
+            return {
+                "events": selected,
+                "cursor": selected[-1]["id"] if selected else len(self.events),
+                "newest": len(self.events),
+                "dropped": False,
+            }
+
+    class Reader:
+        def __init__(self, shared: SharedBus, topics: list[str]) -> None:
+            self.shared = shared
+            self.topics = topics
+            self.cursor = 0
+            self.seen: list[dict] = []
+
+        def poll(self) -> None:
+            res = self.shared.read(self.cursor, self.topics)
+            self.cursor = res["cursor"]
+            self.seen.extend(res["events"])
+
+    shared = SharedBus()
+    shared.publish("telegram.update", {"bot": "main", "update_id": 1})
+    shared.publish("telegram.update", {"bot": "ai", "update_id": 2})
+    shared.publish("telegram.update.ai", {"bot": "ai", "update_id": 2})
+
+    a = Reader(shared, ["telegram.update"])
+    b = Reader(shared, ["telegram.update.ai"])
+    a.poll()
+    b.poll()
+    a.poll()
+    check("читатель общего потока получил оба апдейта", len(a.seen) == 2, str(a.seen))
+    check("читатель своего бота получил только ai", [e["payload"]["update_id"] for e in b.seen] == [2])
+
+
+def test_bus_sends() -> None:
+    """Команда telegram.send выполняется для любого зарегистрированного sender."""
+    import bot as bmod
+    import worker as wmod
+
+    tmp = Path(tempfile.mkdtemp(prefix="tg-ci-"))
+    state = StateStore(tmp / "state.json")
+
+    main = FakeBot("main", "1:a")
+    tr = TelegramTransport({"main": main}, lambda p: None, state=state)
+    # поток поллинга не нужен, а data/bots.json не должен попасть в репозиторий
+    tr._stop.set()
+    old_data, old_bots_file = wmod.DATA_DIR, wmod.BOTS_FILE
+    old_bot_cls = wmod.TelegramBot
+    wmod.DATA_DIR = tmp
+    wmod.BOTS_FILE = tmp / "bots.json"
+    wmod.TelegramBot = FakeBot  # без сети: add_bot создаёт FakeBot
+    try:
+        tr.add_bot("ai", "2:b")
+        added_bot = tr.bots["ai"]
+
+        class SendLink:
+            available = True
+
+            def events(self, since=0, topics=None, limit=100) -> dict:
+                return {
+                    "events": [
+                        {"topic": "telegram.send", "payload": {"chat_id": 5, "text": "t1", "sender": "main"}},
+                        {"topic": "telegram.send", "payload": {"chat_id": 5, "text": "t2", "sender": "ai"}},
+                        {"topic": "telegram.send", "payload": {"chat_id": 5, "media": "fid", "kind": "photo", "sender": "ai"}},
+                    ],
+                    "cursor": 3,
+                    "dropped": False,
+                }
+
+            def publish(self, topic, payload) -> None:
+                pass
+
+        bus = bmod.Bus(tr, state)
+        bus._link = SendLink()
+        bus.available = True
+        bus.poll_commands()
+    finally:
+        wmod.TelegramBot = old_bot_cls
+        wmod.DATA_DIR, wmod.BOTS_FILE = old_data, old_bots_file
+
+    check("main отправил текст", main.last_send[0] == "msg" and main.last_send[2] == "t1", str(main.last_send))
+    check("ai отправил текст и медиа", added_bot.last_send[0] == "media" and added_bot.last_send[2] == "fid",
+          str(added_bot.last_send))
+    check("курсор команд сохранён", state.get("link_cursor") == 3, str(state.get("link_cursor")))
 
 
 def test_client() -> None:
@@ -172,6 +371,10 @@ def test_client() -> None:
     check("клиент: send_media", tg.send_media(5, "fid", kind="photo")["ok"] is True)
     check("клиент: download_file", tg.download_file("fid")["local_path"] == "x")
     check("клиент: watch_updates", tg.watch_updates(0)["topics"] == ["telegram.update"])
+    check("клиент: watch_updates по боту",
+          tg.watch_updates(0, bot=" AI-1 ")["topics"] == ["telegram.update.ai_1"])
+    check("клиент: watch_updates с пустым bot",
+          tg.watch_updates(0, bot="  ")["topics"] == ["telegram.update"])
 
     class ErrLink(FakeLink):
         def call(self, *a, **k):
@@ -279,6 +482,9 @@ if __name__ == "__main__":
     test_env()
     test_state()
     test_transport()
+    test_per_bot_topics()
+    test_multi_reader_bus()
+    test_bus_sends()
     test_client()
     test_web()
     test_once()

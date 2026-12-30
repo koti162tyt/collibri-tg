@@ -505,7 +505,7 @@ class TelegramTransport:
         }
 
     def _bot(self, sender: str | None) -> TelegramBot:
-        name = (sender or "main").strip().lower()
+        name = normalize_bot_name(sender) or "main"
         with self._lock:
             if name not in self.bots:
                 raise TelegramError(
@@ -517,7 +517,7 @@ class TelegramTransport:
 
     def add_bot(self, name: str, token: str) -> dict:
         """Добавляет бота и сразу запускает его поллинг."""
-        name = (name or "").strip().lower().replace("-", "_").replace(" ", "_")
+        name = normalize_bot_name(name)
 
         if not name:
             raise TelegramError("нужно имя бота")
@@ -555,7 +555,7 @@ class TelegramTransport:
 
     def remove_bot(self, name: str) -> bool:
         """Убирает бота из работы: его поток завершится по флагу."""
-        name = (name or "").strip().lower()
+        name = normalize_bot_name(name) or ""
 
         if name == "main":
             raise TelegramError("главного бота убрать нельзя")
@@ -721,6 +721,18 @@ TOKEN_PREFIX = "TG_BOT_"
 LEGACY_TOKEN_PREFIX = "TELEGRAM_TOKEN_"
 
 
+def normalize_bot_name(name: str | None) -> str | None:
+    """Нормализует имя бота: нижний регистр, дефис и пробел → «_».
+
+    Одно правило для имён из окружения, /bots, sender и topic
+    telegram.update.<имя>. Пустое имя → None.
+    """
+    if name is None:
+        return None
+    clean = str(name).strip().lower().replace("-", "_").replace(" ", "_")
+    return clean or None
+
+
 def bot_name_from_env(env_name: str) -> str | None:
     """TG_BOT_SALES → 'sales'. Не наш префикс — None."""
     upper = env_name.upper()
@@ -731,10 +743,7 @@ def bot_name_from_env(env_name: str) -> str | None:
     else:
         return None
 
-    name = env_name[len(prefix):].strip().lower()
-    if not name:
-        return None
-    return name
+    return normalize_bot_name(env_name[len(prefix):])
 
 
 def discover_tokens(environ: dict[str, str] | None = None) -> dict[str, str]:
@@ -760,7 +769,7 @@ def discover_tokens(environ: dict[str, str] | None = None) -> dict[str, str]:
         else:
             continue
 
-        name = name.strip().lower().replace("-", "_").replace(" ", "_")
+        name = normalize_bot_name(name)
         token = (value or "").strip()
         if name and token:
             target[name] = token

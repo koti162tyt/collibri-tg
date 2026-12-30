@@ -37,6 +37,7 @@ from worker import (  # noqa: E402
     TelegramError,
     TelegramTransport,
     load_bots,
+    normalize_bot_name,
 )
 
 EXIT_OK = 0
@@ -78,10 +79,21 @@ class Bus:
             log("шина недоступна: модуль запущен автономно (нет PANEL_URL/токена)")
 
     def publish_update(self, payload: dict) -> None:
-        """Публикует апдейт. Без шины — только лог, чтобы не падать."""
+        """Публикует апдейт. Без шины — только лог, чтобы не падать.
+
+        Апдейт уходит в общий topic telegram.update (обратная совместимость)
+        и в topic конкретного бота telegram.update.<bot>. Подписка на
+        per-bot topic даёт только апдейты нужного бота; подписка на общий
+        даёт все. Несколько читателей независимы: у каждого свой курсор.
+        """
         if not self.available:
             return
+
         self._link.publish("telegram.update", payload)
+
+        bot_name = normalize_bot_name(payload.get("bot"))
+        if bot_name:
+            self._link.publish(f"telegram.update.{bot_name}", payload)
 
     def publish(self, topic: str, payload: dict) -> None:
         if self.available:
