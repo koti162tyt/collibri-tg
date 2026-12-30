@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import types
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -30,8 +31,10 @@ def check(name: str, ok: bool, detail: str = "") -> None:
 
 
 from worker import (  # noqa: E402
+    HTTP_TIMEOUT,
     StateStore,
     TelegramBot,
+    TelegramError,
     TelegramTransport,
     discover_tokens,
     load_bots,
@@ -353,6 +356,148 @@ def test_bus_sends() -> None:
     check("курсор команд сохранён", state.get("link_cursor") == 3, str(state.get("link_cursor")))
 
 
+def test_extra_features() -> None:
+    """Новые методы: цитата, правка, темы форума, членство, альбомы, фото профиля."""
+    calls: list[tuple[str, dict]] = []
+
+    class RecordingBot(TelegramBot):
+        def _call(self, method, params=None, timeout=HTTP_TIMEOUT):
+            calls.append((method, dict(params or {})))
+            if method == "sendMessage":
+                return {"message_id": 101}
+            if method == "sendPhoto":
+                return {"message_id": 102}
+            if method == "sendMediaGroup":
+                return [{"message_id": 201}, {"message_id": 202}]
+            if method == "editMessageText":
+                return {"message_id": 101}
+            if method == "editMessageCaption":
+                return {"message_id": 102}
+            if method == "createForumTopic":
+                return {"message_thread_id": 777}
+            if method == "getChatMember":
+                return {"user_id": 5, "status": "administrator", "can_manage_chat": True}
+            if method == "getUserProfilePhotos":
+                return {"total_count": 1, "photos": [[{"file_id": "f1", "width": 640, "height": 640}]]}
+            return {}
+
+    bot = RecordingBot("main", "1:a")
+
+    # 1. Цитата в ответе: quote и quote_entities внутри reply_parameters
+    bot.send_message(5, "hi", reply_to=41, quote="цитата", quote_entities=[{"type": "bold", "offset": 0, "length": 6}])
+    method, params = calls[-1]
+    rp = params.get("reply_parameters") or {}
+    check("цитата: reply_parameters.quote", rp.get("quote") == "цитата", str(rp))
+    check("цитата: quote_entities", rp.get("quote_entities") == [{"type": "bold", "offset": 0, "length": 6}], str(rp))
+    check("цитата: message_id и allow_sending_without_reply",
+          rp.get("message_id") == 41 and rp.get("allow_sending_without_reply") is True, str(rp))
+
+    # без reply_to цитата не шлётся
+    bot.send_message(5, "hi")
+    check("без reply_to нет reply_parameters", "reply_parameters" not in calls[-1][1])
+
+    # 2. Правка текста и подписи
+    bot.edit_message(5, 101, text="новый", parse_mode="HTML")
+    method, params = calls[-1]
+    check("editMessageText", method == "editMessageText" and params["message_id"] == 101
+          and params["text"] == "новый", f"{method} {params}")
+    bot.edit_message(5, 102, caption="подпись")
+    method, params = calls[-1]
+    check("editMessageCaption", method == "editMessageCaption" and params["caption"] == "подпись", f"{method} {params}")
+    try:
+        bot.edit_message(5, 102)
+        check("edit без text/caption — ошибка", False)
+    except TelegramError:
+        check("edit без text/caption — ошибка", True)
+
+    # 3. Тема форума
+    topic = bot.create_forum_topic(-100, "Новости")
+    check("createForumTopic", calls[-1][0] == "createForumTopic"
+          and calls[-1][1] == {"chat_id": -100, "name": "Новости"}
+          and topic["message_thread_id"] == 777, str(calls[-1]))
+
+    # 4. Членство/права
+    member = bot.get_chat_member(-100, 5)
+    check("getChatMember", calls[-1][0] == "getChatMember"
+          and calls[-1][1] == {"chat_id": -100, "user_id": 5}
+          and member["status"] == "administrator" and member["can_manage_chat"] is True, str(member))
+
+    # 5. Альбом без локальных файлов
+    result = bot.send_media_group(-100, [
+        {"media": "fid1", "kind": "photo", "caption": "раз"},
+        {"media": "fid2", "kind": "video"},
+    ], reply_to=41, quote="q")
+    method, params = calls[-1]
+    check("sendMediaGroup", method == "sendMediaGroup"
+          and [m["type"] for m in params["media"]] == ["photo", "video"]
+          and params["media"][0]["media"] == "fid1"
+          and params["media"][0]["caption"] == "раз"
+          and params["reply_parameters"]["quote"] == "q", f"{method} {params}")
+    check("sendMediaGroup: список message_id", [m["message_id"] for m in result] == [201, 202], str(result))
+
+    # альбом с локальным файлом собирает attach://fileN (multipart-путь)
+    tmp_file = Path(tempfile.mkdtemp(prefix="tg-ci-")) / "pic.txt"
+    tmp_file.write_bytes(b"hello")
+    uploads: dict = {}
+    original_upload_group = TelegramBot._upload_group
+
+    def fake_upload_group(self, params, uploads_arg):
+        uploads.update(uploads_arg)
+        uploads["__params__"] = params
+        return [{"message_id": 301}]
+
+    TelegramBot._upload_group = fake_upload_group
+    try:
+        bot.send_media_group(-100, [{"media": str(tmp_file), "kind": "document"}])
+    finally:
+        TelegramBot._upload_group = original_upload_group
+    spec = uploads.get("__params__", {}).get("media", [{}])[0]
+    check("альбом с локальным файлом", spec.get("media") == "attach://file0"
+          and uploads.get("file0") == tmp_file, str(spec))
+
+    # 6. Фото профиля пользователя
+    photos = bot.get_user_profile_photos(5, limit=1)
+    check("getUserProfilePhotos", calls[-1][0] == "getUserProfilePhotos"
+          and calls[-1][1].get("user_id") == 5 and calls[-1][1].get("limit") == 1
+          and photos["total_count"] == 1, str(calls[-1]))
+
+    # 7. Обёртки транспорта: sender и edit/forum/media_group
+    transport_calls: list[tuple] = []
+
+    class TransportBot(RecordingBot):
+        def get_chat_member(self, chat_id, user_id):
+            transport_calls.append(("member", chat_id, user_id))
+            return {"status": "member"}
+
+        def get_user_profile_photos(self, user_id, **kw):
+            transport_calls.append(("photos", user_id, kw))
+            return {"total_count": 0, "photos": []}
+
+        def send_media_group(self, chat_id, items, **kw):
+            transport_calls.append(("album", chat_id, items, kw))
+            return [{"message_id": 1}]
+
+        def edit_message(self, chat_id, message_id, **kw):
+            transport_calls.append(("edit", chat_id, message_id, kw))
+            return {"message_id": message_id}
+
+        def create_forum_topic(self, chat_id, name):
+            transport_calls.append(("topic", chat_id, name))
+            return {"message_thread_id": 55}
+
+    t_bot = TransportBot("ai", "2:b")
+    tr = TelegramTransport({"ai": t_bot}, lambda p: None, state=StateStore(
+        Path(tempfile.mkdtemp(prefix="tg-ci-")) / "state.json"))
+    tr.edit_message("ai", -100, 5, text="x")
+    tr.create_forum_topic("ai", -100, "Тема")
+    tr.get_chat_member("ai", -100, 7)
+    tr.get_user_profile_photos("ai", 7, limit=2)
+    tr.send_media_group("ai", -100, [{"media": "f"}])
+    check("транспорт: edit/forum/member/photos/album через sender",
+          [c[0] for c in transport_calls] == ["edit", "topic", "member", "photos", "album"],
+          str([c[0] for c in transport_calls]))
+
+
 def test_client() -> None:
     import transport_client as tc
 
@@ -382,6 +527,16 @@ def test_client() -> None:
                 return Resp(200, {"ok": True, "message_id": 8})
             if path == "/file":
                 return Resp(200, {"ok": True, "local_path": "x"})
+            if path == "/edit":
+                return Resp(200, {"ok": True, "message_id": 9})
+            if path == "/send_media_group":
+                return Resp(200, {"ok": True, "message_ids": [1, 2]})
+            if path == "/forum_topic":
+                return Resp(200, {"ok": True, "message_thread_id": 77})
+            if path == "/chat/5/member/7?sender=ai":
+                return Resp(200, {"ok": True, "member": {"user_id": 7, "status": "member"}})
+            if path == "/user/7/photos?sender=ai&limit=2":
+                return Resp(200, {"ok": True, "photos": [], "total_count": 0})
             return Resp(404, {"error": "нет"})
 
         def events(self, since=0, topics=None, limit=100):
@@ -398,6 +553,15 @@ def test_client() -> None:
           tg.watch_updates(0, bot=" AI-1 ")["topics"] == ["telegram.update.ai_1"])
     check("клиент: watch_updates с пустым bot",
           tg.watch_updates(0, bot="  ")["topics"] == ["telegram.update"])
+    check("клиент: send с цитатой",
+          tg.send(5, "hi", reply_to=41, quote="q")["message_id"] == 7)
+    check("клиент: edit", tg.edit(5, 9, text="y")["ok"] is True)
+    check("клиент: edit caption", tg.edit(5, 9, caption="c")["ok"] is True)
+    check("клиент: forum_topic", tg.forum_topic(-100, "Тема")["message_thread_id"] == 77)
+    check("клиент: chat_member", tg.chat_member(5, 7, sender="ai")["status"] == "member")
+    check("клиент: user_photos", tg.user_photos(7, sender="ai", limit=2)["total_count"] == 0)
+    check("клиент: send_media_group",
+          tg.send_media_group(5, [{"media": "f"}])["message_ids"] == [1, 2])
 
     class ErrLink(FakeLink):
         def call(self, *a, **k):
@@ -410,6 +574,15 @@ def test_client() -> None:
         check("клиент: ошибка поднимается", "bad" in str(e), str(e))
 
 
+def _http_status(func) -> int:
+    """Код HTTP-ответа для запроса, который ожидается неуспешным."""
+    try:
+        func()
+        return 200
+    except urllib.error.HTTPError as e:
+        return e.code
+
+
 def test_web() -> None:
     from web import WebServer, web_config
 
@@ -419,11 +592,29 @@ def test_web() -> None:
         def snapshot(self):
             return {"updates": 1, "bots": {}}
 
-        def get_chat(self, chat_id):
+        def get_chat(self, chat_id, sender=None):
             return {"id": chat_id}
 
         def send_message(self, sender, chat_id, text, **kw):
             return {"message_id": 5}
+
+        def send_media(self, sender, chat_id, media, **kw):
+            return {"message_id": 6}
+
+        def edit_message(self, sender, chat_id, message_id, **kw):
+            return {"message_id": message_id}
+
+        def create_forum_topic(self, sender, chat_id, name):
+            return {"message_thread_id": 77}
+
+        def get_chat_member(self, sender, chat_id, user_id):
+            return {"user_id": user_id, "status": "member"}
+
+        def get_user_profile_photos(self, sender, user_id, **kw):
+            return {"total_count": 1, "photos": [[{"file_id": "f"}]]}
+
+        def send_media_group(self, sender, chat_id, items, **kw):
+            return [{"message_id": 8}, {"message_id": 9}]
 
         def download_file(self, file_id, sender=None):
             return {"local_path": "x", "file_path": "p", "file_size": 1}
@@ -465,6 +656,19 @@ def test_web() -> None:
         check("web: /chat", get("/chat/123")["chat"]["id"] == 123)
         check("web: /send", post("/send", {"chat_id": 5, "text": "hi"})["message_id"] == 5)
         check("web: /file", post("/file", {"file_id": "f"})["ok"] is True)
+        check("web: /send с цитатой",
+              post("/send", {"chat_id": 5, "text": "hi", "reply_to": 41,
+                             "quote": "цитата", "quote_entities": [{"type": "bold"}]})["ok"] is True)
+        check("web: /edit", post("/edit", {"chat_id": 5, "message_id": 9, "text": "y"})["ok"] is True)
+        check("web: /edit caption",
+              post("/edit", {"chat_id": 5, "message_id": 9, "caption": "c"})["ok"] is True)
+        check("web: /edit без text/caption — 400", _http_status(
+            lambda: post("/edit", {"chat_id": 5, "message_id": 9})) == 400)
+        check("web: /forum_topic", post("/forum_topic", {"chat_id": 5, "name": "Тема"}).get("ok") is True)
+        check("web: /send_media_group",
+              post("/send_media_group", {"chat_id": 5, "items": [{"media": "f"}]})["ok"] is True)
+        check("web: член чата", get("/chat/5/member/7")["ok"] is True)
+        check("web: фото пользователя", get("/user/5/photos")["ok"] is True)
     finally:
         srv.stop()
 
@@ -509,6 +713,7 @@ if __name__ == "__main__":
     test_per_bot_topics()
     test_multi_reader_bus()
     test_bus_sends()
+    test_extra_features()
     test_client()
     test_web()
     test_once()

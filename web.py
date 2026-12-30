@@ -14,10 +14,20 @@ import json
 import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 # Порт для автономного запуска, когда панели нет.
 DEFAULT_WEB_PORT = int(os.getenv("TG_WEB_PORT") or 8090)
+
+
+def _int_or_none(value):
+    """Первый элемент query-списка как int или None."""
+    if not value:
+        return None
+    try:
+        return int(value[0])
+    except (TypeError, ValueError):
+        return None
 
 
 def log(message: str) -> None:
@@ -104,12 +114,46 @@ class WebServer:
                     return self._send_json(200, {"bots": sorted(api.transport.bots)})
 
                 if path.startswith("/chat/"):
-                    chat_id = path[len("/chat/"):]
+                    parts = [p for p in path.split("/") if p]
+                    query = parse_qs(urlparse(self.path).query)
+                    sender = (query.get("sender") or ["main"])[-1]
+
+                    # GET /chat/<chat_id>/member/<user_id>?sender=main
+                    if len(parts) == 4 and parts[0] == "chat" and parts[2] == "member":
+                        try:
+                            member = api.transport.get_chat_member(
+                                sender, int(parts[1]), int(parts[3]),
+                            )
+                        except Exception as e:  # noqa: BLE001
+                            return self._send_json(400, {"error": str(e)})
+                        return self._send_json(200, {"ok": True, "member": member})
+
+                    chat_id = parts[1] if len(parts) == 2 else None
+                    if chat_id is None:
+                        return self._send_json(404, {"error": "нет такого пути"})
                     try:
-                        chat = api.transport.get_chat(int(chat_id))
-                        return self._send_json(200, {"chat": chat})
+                        chat = api.transport.get_chat(int(chat_id), sender=sender)
                     except Exception as e:  # noqa: BLE001
                         return self._send_json(400, {"error": str(e)})
+                    return self._send_json(200, {"chat": chat})
+
+                # GET /user/<user_id>/photos?sender=main
+                if path.startswith("/user/"):
+                    parts = [p for p in path.split("/") if p]
+                    query = parse_qs(urlparse(self.path).query)
+                    sender = (query.get("sender") or ["main"])[-1]
+                    if len(parts) == 3 and parts[0] == "user" and parts[2] == "photos":
+                        try:
+                            photos = api.transport.get_user_profile_photos(
+                                sender, int(parts[1]),
+                                offset=_int_or_none(query.get("offset")),
+                                limit=_int_or_none(query.get("limit")),
+                            )
+                        except Exception as e:  # noqa: BLE001
+                            return self._send_json(400, {"error": str(e)})
+                        return self._send_json(200, {"ok": True, "photos": photos.get("photos") or [],
+                                                     "total_count": photos.get("total_count")})
+                    return self._send_json(404, {"error": "нет такого пути"})
 
                 return self._send_json(404, {"error": "нет такого пути"})
 
@@ -154,6 +198,8 @@ class WebServer:
                             thread_id=body.get("thread_id"),
                             parse_mode=body.get("parse_mode", "HTML"),
                             reply_to=body.get("reply_to"),
+                            quote=body.get("quote"),
+                            quote_entities=body.get("quote_entities"),
                             disable_preview=body.get("disable_preview", True),
                         )
                     except Exception as e:  # noqa: BLE001
@@ -174,10 +220,75 @@ class WebServer:
                             kind=body.get("kind") or "document",
                             thread_id=body.get("thread_id"),
                             reply_to=body.get("reply_to"),
+                            quote=body.get("quote"),
+                            quote_entities=body.get("quote_entities"),
+                            parse_mode=body.get("parse_mode", "HTML"),
                         )
                     except Exception as e:  # noqa: BLE001
                         return self._send_json(400, {"error": str(e)})
                     return self._send_json(200, {"ok": True, "message_id": result.get("message_id")})
+
+                if path == "/edit":
+                    chat_id = body.get("chat_id")
+                    message_id = body.get("message_id")
+                    if chat_id is None or message_id is None:
+                        return self._send_json(400, {"error": "нужны chat_id и message_id"})
+                    if body.get("text") is None and body.get("caption") is None:
+                        return self._send_json(400, {"error": "нужен text или caption"})
+                    try:
+                        result = api.transport.edit_message(
+                            body.get("sender"),
+                            chat_id,
+                            message_id,
+                            text=body.get("text"),
+                            caption=body.get("caption"),
+                            parse_mode=body.get("parse_mode", "HTML"),
+                            disable_preview=body.get("disable_preview", True),
+                        )
+                    except Exception as e:  # noqa: BLE001
+                        return self._send_json(400, {"error": str(e)})
+                    message = isinstance(result, dict) and result or {}
+                    return self._send_json(200, {
+                        "ok": True,
+                        "message_id": message.get("message_id", message_id),
+                    })
+
+                if path == "/send_media_group":
+                    chat_id = body.get("chat_id")
+                    items = body.get("items")
+                    if chat_id is None or not isinstance(items, list) or not items:
+                        return self._send_json(400, {"error": "нужны chat_id и непустой items"})
+                    try:
+                        results = api.transport.send_media_group(
+                            body.get("sender"),
+                            chat_id,
+                            items,
+                            thread_id=body.get("thread_id"),
+                            reply_to=body.get("reply_to"),
+                            quote=body.get("quote"),
+                            quote_entities=body.get("quote_entities"),
+                        )
+                    except Exception as e:  # noqa: BLE001
+                        return self._send_json(400, {"error": str(e)})
+                    message_ids = [item.get("message_id") for item in results if isinstance(item, dict)]
+                    return self._send_json(200, {"ok": True, "message_ids": message_ids})
+
+                if path == "/forum_topic":
+                    chat_id = body.get("chat_id")
+                    name = (body.get("name") or "").strip()
+                    if chat_id is None or not name:
+                        return self._send_json(400, {"error": "нужны chat_id и name"})
+                    try:
+                        result = api.transport.create_forum_topic(
+                            body.get("sender"), chat_id, name,
+                        )
+                    except Exception as e:  # noqa: BLE001
+                        return self._send_json(400, {"error": str(e)})
+                    topic = isinstance(result, dict) and result or {}
+                    return self._send_json(200, {
+                        "ok": True,
+                        "message_thread_id": topic.get("message_thread_id"),
+                    })
 
                 if path == "/file":
                     file_id = body.get("file_id")

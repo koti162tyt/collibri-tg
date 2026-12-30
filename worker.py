@@ -109,6 +109,22 @@ class TelegramError(RuntimeError):
     """Ошибка ответа Telegram API."""
 
 
+def _reply_parameters(reply_to: int | None, quote: str | None = None,
+                      quote_entities: list | None = None) -> dict | None:
+    """Собирает reply_parameters: message_id, allow_sending_without_reply, цитата."""
+    if not reply_to:
+        return None
+    params: dict = {
+        "message_id": reply_to,
+        "allow_sending_without_reply": True,
+    }
+    if quote:
+        params["quote"] = quote
+    if quote_entities:
+        params["quote_entities"] = quote_entities
+    return params
+
+
 class TelegramBot:
     """Один бот: token, имя роли, username/id."""
 
@@ -185,6 +201,8 @@ class TelegramBot:
                      thread_id: int | None = None,
                      parse_mode: str | None = "HTML",
                      reply_to: int | None = None,
+                     quote: str | None = None,
+                     quote_entities: list | None = None,
                      disable_preview: bool = True) -> dict:
         params: dict = {
             "chat_id": chat_id,
@@ -196,17 +214,17 @@ class TelegramBot:
         if thread_id:
             params["message_thread_id"] = thread_id
         if reply_to:
-            params["reply_parameters"] = {
-                "message_id": reply_to,
-                "allow_sending_without_reply": True,
-            }
+            params["reply_parameters"] = _reply_parameters(reply_to, quote, quote_entities)
         return self._call("sendMessage", params)
 
     def send_media(self, chat_id: int, media: str, *,
                    caption: str | None = None,
                    kind: str = "document",
                    thread_id: int | None = None,
-                   reply_to: int | None = None) -> dict:
+                   reply_to: int | None = None,
+                   quote: str | None = None,
+                   quote_entities: list | None = None,
+                   parse_mode: str | None = "HTML") -> dict:
         """Отправляет файл: media — file_id Telegram, URL или локальный путь."""
         method = {
             "photo": "sendPhoto",
@@ -229,14 +247,12 @@ class TelegramBot:
         params: dict = {"chat_id": chat_id}
         if caption:
             params["caption"] = caption
-            params["parse_mode"] = "HTML"
+            if parse_mode:
+                params["parse_mode"] = parse_mode
         if thread_id:
             params["message_thread_id"] = thread_id
         if reply_to:
-            params["reply_parameters"] = {
-                "message_id": reply_to,
-                "allow_sending_without_reply": True,
-            }
+            params["reply_parameters"] = _reply_parameters(reply_to, quote, quote_entities)
 
         local_path = Path(media)
         if local_path.is_file() and not str(media).startswith(("http://", "https://")):
@@ -246,6 +262,150 @@ class TelegramBot:
 
         params[field] = media
         return self._call(method, params)
+
+    def edit_message(self, chat_id: int, message_id: int, *,
+                     text: str | None = None,
+                     caption: str | None = None,
+                     parse_mode: str | None = "HTML",
+                     disable_preview: bool = True) -> dict:
+        """Правит текст (editMessageText) или подпись (editMessageCaption)."""
+        if text is not None:
+            params: dict = {
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "text": text,
+                "disable_web_page_preview": disable_preview,
+            }
+            if parse_mode:
+                params["parse_mode"] = parse_mode
+            return self._call("editMessageText", params)
+
+        if caption is not None:
+            params = {
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "caption": caption,
+            }
+            if parse_mode:
+                params["parse_mode"] = parse_mode
+            return self._call("editMessageCaption", params)
+
+        raise TelegramError("нужен text или caption")
+
+    def create_forum_topic(self, chat_id: int, name: str) -> dict:
+        """Создаёт тему форума. Возвращает результат с message_thread_id."""
+        return self._call("createForumTopic", {"chat_id": chat_id, "name": name})
+
+    def get_chat_member(self, chat_id: int, user_id: int) -> dict:
+        """Участник чата: status и права (getChatMember)."""
+        return self._call("getChatMember", {"chat_id": chat_id, "user_id": user_id})
+
+    def get_user_profile_photos(self, user_id: int, *,
+                                offset: int | None = None,
+                                limit: int | None = None) -> dict:
+        """Фотографии профиля пользователя (getUserProfilePhotos)."""
+        params: dict = {"user_id": user_id}
+        if offset is not None:
+            params["offset"] = offset
+        if limit is not None:
+            params["limit"] = limit
+        return self._call("getUserProfilePhotos", params)
+
+    def send_media_group(self, chat_id: int, items: list[dict], *,
+                         thread_id: int | None = None,
+                         reply_to: int | None = None,
+                         quote: str | None = None,
+                         quote_entities: list | None = None) -> list[dict]:
+        """Альбом: items = [{media, kind?, caption?}], media — file_id/URL/путь.
+
+        Возвращает список отправленных сообщений (у каждого message_id).
+        """
+        if not items:
+            raise TelegramError("альбом пуст: нужен хотя бы один элемент")
+
+        params: dict = {"chat_id": chat_id}
+        if thread_id:
+            params["message_thread_id"] = thread_id
+        if reply_to:
+            params["reply_parameters"] = _reply_parameters(reply_to, quote, quote_entities)
+
+        media_specs: list[dict] = []
+        uploads: dict[str, Path] = {}
+        for index, item in enumerate(items):
+            if not isinstance(item, dict) or not item.get("media"):
+                raise TelegramError(f"элемент альбома {index}: нужен media")
+            kind = str(item.get("kind") or "photo")
+            media_type = {
+                "photo": "photo",
+                "video": "video",
+                "animation": "animation",
+                "audio": "audio",
+                "document": "document",
+            }.get(kind, "document")
+            media_value = item["media"]
+            local_path = Path(str(media_value))
+            if local_path.is_file() and not str(media_value).startswith(("http://", "https://")):
+                field_name = f"file{index}"
+                uploads[field_name] = local_path
+                media_value = f"attach://{field_name}"
+
+            spec: dict = {"type": media_type, "media": media_value}
+            if item.get("caption"):
+                spec["caption"] = item["caption"]
+                spec["parse_mode"] = item.get("parse_mode") or "HTML"
+            media_specs.append(spec)
+
+        params["media"] = media_specs
+        if uploads:
+            return self._upload_group(params, uploads)
+        return self._call("sendMediaGroup", params)
+
+    def _upload_group(self, params: dict, uploads: dict[str, Path]) -> list[dict]:
+        """sendMediaGroup с локальными файлами: attach://fileN в multipart."""
+        boundary = f"----collibri{int(time.time() * 1000)}"
+        parts: list[bytes] = []
+        for key, value in params.items():
+            if isinstance(value, (dict, list)):
+                value = json.dumps(value, ensure_ascii=False)
+            parts.append(
+                f"--{boundary}\r\n"
+                f"Content-Disposition: form-data; name=\"{key}\"\r\n\r\n"
+                f"{value}\r\n".encode("utf-8")
+            )
+
+        body = b"".join(parts)
+        for field_name, path in uploads.items():
+            body += (
+                f"--{boundary}\r\n"
+                f"Content-Disposition: form-data; name=\"{field_name}\"; "
+                f"filename=\"{path.name}\"\r\n"
+                f"Content-Type: application/octet-stream\r\n\r\n"
+            ).encode("utf-8") + path.read_bytes() + b"\r\n"
+        body += f"--{boundary}--\r\n".encode("utf-8")
+
+        request = urllib.request.Request(
+            f"{API_BASE}/bot{self.token}/sendMediaGroup",
+            data=body,
+            headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "Accept": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=120) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            try:
+                payload = json.loads(e.read().decode("utf-8"))
+            except Exception:
+                raise TelegramError(f"альбом не отправлен: HTTP {e.code}") from None
+        except Exception as e:
+            raise TelegramError(f"альбом не отправлен: {e}") from None
+
+        if not payload.get("ok"):
+            raise TelegramError(f"{payload.get('error_code')}: {payload.get('description')}")
+        return payload.get("result") or []
 
     def _upload(self, method: str, params: dict, path: Path, field: str) -> dict:
         """Multipart-загрузка локального файла. Возвращает результат Telegram."""
@@ -492,6 +652,41 @@ class TelegramTransport:
     def get_chat(self, chat_id: int, sender: str | None = None) -> dict:
         """Информация о чате (getChat)."""
         return self._bot(sender).get_chat(chat_id)
+
+    def edit_message(self, sender: str | None, chat_id: int, message_id: int, **kwargs) -> dict:
+        """Правка текста или подписи сообщения."""
+        bot = self._bot(sender)
+        try:
+            return bot.edit_message(chat_id, message_id, **kwargs)
+        except TelegramError as e:
+            self._bump("send_errors", str(e))
+            raise
+
+    def create_forum_topic(self, sender: str | None, chat_id: int, name: str) -> dict:
+        """Создать тему форума."""
+        bot = self._bot(sender)
+        try:
+            return bot.create_forum_topic(chat_id, name)
+        except TelegramError as e:
+            self._bump("send_errors", str(e))
+            raise
+
+    def get_chat_member(self, sender: str | None, chat_id: int, user_id: int) -> dict:
+        """Участник чата: status и права."""
+        return self._bot(sender).get_chat_member(chat_id, user_id)
+
+    def get_user_profile_photos(self, sender: str | None, user_id: int, **kwargs) -> dict:
+        """Фотографии профиля пользователя Telegram."""
+        return self._bot(sender).get_user_profile_photos(user_id, **kwargs)
+
+    def send_media_group(self, sender: str | None, chat_id: int, items: list[dict], **kwargs) -> list[dict]:
+        """Альбом: список отправленных сообщений."""
+        bot = self._bot(sender)
+        try:
+            return bot.send_media_group(chat_id, items, **kwargs)
+        except TelegramError as e:
+            self._bump("send_errors", str(e))
+            raise
 
     def download_file(self, file_id: str, sender: str | None = None) -> dict:
         """Скачивает файл Telegram по file_id в data/."""

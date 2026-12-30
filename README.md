@@ -101,6 +101,11 @@ from transport_client import TelegramClient
 tg = TelegramClient(Link())
 tg.send(-100123, "Привет", sender="ai")
 tg.send_media(-100123, file_id, kind="photo", caption="Фото", sender="ai")
+tg.send_media_group(-100123, [{"media": file_id, "kind": "photo", "caption": "Фото"}], sender="ai")
+tg.edit(-100123, 42, text="Новый текст", sender="ai")
+tg.forum_topic(-100123, "Новости", sender="ai")
+tg.chat_member(-100123, 111, sender="ai")
+tg.user_photos(111)
 tg.add_bot("ai", "<токен>")            # зарегистрировать бота на ходу
 updates = tg.watch_updates(since=cursor)
 ```
@@ -203,18 +208,43 @@ cursor = res["cursor"]   # {"events": [...], "cursor": N, "newest": M, "dropped"
 ```
 
 С медиа: вместо `text` — `media` (file_id/URL/путь) и `kind`.
+Для цитаты добавь `quote` и `quote_entities` (при наличии `reply_to`).
 
 ### HTTP-методы
 
 ```http
-POST /send        {"chat_id": -100123, "text": "Привет", "sender": "main"}
-POST /send_media  {"chat_id": -100123, "media": "<file_id>", "kind": "photo", "caption": "..."}
-POST /file        {"file_id": "<file_id>"}
-GET  /stats       # счётчики и боты
+POST /send            {"chat_id": -100123, "text": "Привет", "sender": "main",
+                       "reply_to": 41, "quote": "цитата", "quote_entities": [...],
+                       "thread_id": null, "parse_mode": "HTML", "disable_preview": true}
+POST /send_media      {"chat_id": -100123, "media": "<file_id>", "kind": "photo", "caption": "...",
+                       "sender": "main", "reply_to": 41, "quote": "цитата"}
+POST /send_media_group {"chat_id": -100123, "items": [{"media": "<file_id>", "kind": "photo", "caption": "..."},
+                                                      {"media": "https://...", "kind": "video"}],
+                        "sender": "main", "thread_id": null, "reply_to": 41}
+POST /edit            {"chat_id": -100123, "message_id": 42, "text": "новый текст",
+                       "sender": "main", "parse_mode": "HTML"}
+POST /edit            {"chat_id": -100123, "message_id": 42, "caption": "новая подпись", "sender": "main"}
+POST /forum_topic     {"chat_id": -100123, "name": "Новости", "sender": "main"}
+POST /file            {"file_id": "<file_id>", "sender": "main"}
+GET  /chat/<chat_id>                      # getChat
+GET  /chat/<chat_id>/member/<user_id>     # getChatMember: {"ok": true, "member": {...}}
+GET  /user/<user_id>/photos               # getUserProfilePhotos: {"ok": true, "photos": [...], "total_count": N}
+GET  /stats                               # счётчики и боты
 GET  /health
 ```
 
-`/send` и `/send_media` возвращают `{"ok": true, "message_id": ...}`.
+Ответы:
+
+- `/send`, `/send_media` → `{"ok": true, "message_id": ...}`;
+- `/send_media_group` → `{"ok": true, "message_ids": [...]}` (по одному на элемент альбома);
+- `/edit` → `{"ok": true, "message_id": ...}`;
+- `/forum_topic` → `{"ok": true, "message_thread_id": ...}`;
+- `/chat/<id>/member/<user_id>` → `{"ok": true, "member": {"user_id": ..., "status": "administrator|member|...", "can_*": ...}}` — поля прав как отдаёт Telegram;
+- `/user/<id>/photos` → `{"ok": true, "photos": [[{"file_id": "...", "width": 640, "height": 640, ...}]], "total_count": N}`.
+
+Цитата (`quote`, `quote_entities`) передаётся в `reply_parameters` вместе с `message_id` и `allow_sending_without_reply` — только когда указан `reply_to`. `quote_entities` — разметка цитаты в формате Telegram MessageEntity. В `send_media_group` элемент `items` — `{"media": file_id|URL|локальный путь, "kind": "photo|video|animation|audio|document", "caption": "...", "parse_mode": "..."}`; при локальных файлах транспорт сам собирает multipart с `attach://fileN`.
+
+Все методы принимают `sender` — имя бота (по умолчанию `main`); права «владельца» у бота нет, слать может любой модуль. В `send_media_group` альбом Telegram допускает от 2 до 10 элементов.
 
 ## Запуск
 
