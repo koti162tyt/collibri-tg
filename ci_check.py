@@ -57,6 +57,17 @@ def test_env() -> None:
     toks3 = discover_tokens({"TG_BOT_MAIN": "new", "TELEGRAM_TOKEN_MAIN": "old"})
     check("TG_BOT_ важнее старого", toks3 == {"main": "new"}, str(toks3))
 
+    # только старый префикс — модуль всё равно должен собрать ботов
+    toks_legacy_only = discover_tokens({"TELEGRAM_TOKEN_MAIN": "old"})
+    check("только TELEGRAM_TOKEN_* — main найден", toks_legacy_only == {"main": "old"}, str(toks_legacy_only))
+    # оба префикса одновременно: старый добирает ботов, которых нет в новом
+    toks_both = discover_tokens({
+        "TG_BOT_MAIN": "new", "TG_BOT_AI": "a1",
+        "TELEGRAM_TOKEN_MAIN": "old", "TELEGRAM_TOKEN_SALES": "s1",
+    })
+    check("оба префикса: TG_BOT_ важнее для совпадающих имён",
+          toks_both == {"main": "new", "ai": "a1", "sales": "s1"}, str(toks_both))
+
     toks4 = discover_tokens({"TG_BOT_MAIN": "1:a", "TG_BOT_SALES-TEAM": "2:b", "TG_BOT_EMPTY": ""})
     check("имена нормализуются, пустые игнорируются", toks4 == {"main": "1:a", "sales_team": "2:b"}, str(toks4))
     check("normalize_bot_name", normalize_bot_name(" Sales-Team ") == "sales_team"
@@ -67,6 +78,18 @@ def test_env() -> None:
         check("без main — ошибка", False)
     except RuntimeError as e:
         check("без main — ошибка", "TG_BOT_MAIN" in str(e), str(e))
+
+
+def test_manifest() -> None:
+    """module.yaml объявляет оба префикса токенов и checks."""
+    root = Path(__file__).resolve().parent
+    text = (root / "module.yaml").read_text(encoding="utf-8")
+
+    check("manifest: tg_bot_* объявлен", "tg_bot_*:" in text)
+    check("manifest: telegram_token_* объявлен", "telegram_token_*:" in text)
+    check("manifest: оба префикса необязательны для ядра",
+          text.count("required: false") >= 2, "нет required: false")
+    check("manifest: checks на месте", "python ci_check.py" in text)
 
 
 def test_state() -> None:
@@ -480,6 +503,7 @@ def test_once() -> None:
 
 if __name__ == "__main__":
     test_env()
+    test_manifest()
     test_state()
     test_transport()
     test_per_bot_topics()
