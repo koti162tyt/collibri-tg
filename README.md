@@ -270,3 +270,15 @@ python bot.py --once     # одна итерация и штатный выхо�
 Без `PANEL_URL`/`PANEL_INTERNAL_TOKEN` модуль работает, но апдейты никуда
 не публикует — только отвечает на HTTP-методы (порт `TG_WEB_PORT`, по
 умолчанию 8090). Под панелью порт задаёт `PANEL_MODULE_PORT`.
+
+## История
+
+Краткие записи о выполненных заданиях (файлы, коммиты, как проверить, ограничения).
+
+- **2026-12-15 — транспорт Telegram.** Боты из окружения (`TG_BOT_*`, старый `TELEGRAM_TOKEN_*`), поллинг `getUpdates` с `deleteWebhook`, отправка и медиа через HTTP и шину. Файлы: `bot.py`, `worker.py`, `web.py`, `link.py`. Коммит `678d91a`. Проверка: `python ci_check.py`.
+- **2026-12-18 — скелет example-module и CI.** `bot.py`/`worker.py`/`web.py`, персистентные курсоры `tg_offsets` и `link_cursor`, `--once`, хелпер `transport_client.py`, workflow. Коммит `04276ad`. Проверка: `python -m py_compile ...` + `python ci_check.py`.
+- **2026-12-27 — CI ядра.** В `module.yaml` добавлены `checks` (compile, transport). Коммит `ab26d10`.
+- **2026-12-30 — topic на каждого бота.** Каждый апдейт публикуется в `telegram.update` и `telegram.update.<bot>`; `watch_updates(..., bot=...)`; независимые курсоры читателей. Файлы: `bot.py`, `worker.py`, `transport_client.py`, `ci_check.py`. Коммит `0d81723`.
+- **2026-12-30 — приём `TELEGRAM_TOKEN_*`.** Оба префикса объявлены в `module.yaml` с `required: false`; `TG_BOT_*` важнее; наличие `main` проверяет транспорт. Файлы: `module.yaml`, `README.md`, `ci_check.py`. Коммит `92d3f0c`.
+- **2026-12-30 — цитаты, правка, темы, членство, альбомы, фото.** Новые поля и методы: `quote`/`quote_entities`, `POST /edit`, `POST /forum_topic`, `GET /chat/<id>/member/<uid>`, `POST /send_media_group`, `GET /user/<id>/photos`, хелпер и README. Файлы: `worker.py`, `web.py`, `transport_client.py`, `ci_check.py`, `README.md`. Коммит `1509007`. Проверка: `python ci_check.py`. Ограничения: лимиты Telegram (4096 символов текста, 1024 подписи, 2–10 элементов альбома); медиа 50 МБ; только поллинг, вебхук не поддерживается.
+- **2027-01-02 — раздел «История».** Добавлены записи о заданиях и правило: значения токенов и секретов в README не записываются, только имена переменных. Проверка: сверить даты и коммиты с `git log`.
